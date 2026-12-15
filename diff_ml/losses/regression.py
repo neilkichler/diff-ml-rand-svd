@@ -17,7 +17,13 @@ from diff_ml.losses.directions import (
     get_rand_SVD_directions,
     get_rand_SVD_directions_per_x,
 )
-from diff_ml.ad import hvp_batch, t3vp_batch, hvp_batch_per_input
+from diff_ml.ad import (
+    hvp_batch,
+    hvp_batch_per_input,
+    t3vp_batch,
+    value_grad_and_hvp_batch,
+    value_grad_and_hvp_batch_per_input,
+)
 
 
 def standard_loss_fn(model, batch: DifferentialData):
@@ -51,6 +57,40 @@ def value_and_first_order_loss_fn(model, batch: DifferentialData):
     y_pred, dydx_pred = vmap(eqx.filter_value_and_grad(MakeScalar(model)))(batch.x)
     assert dydx_pred.shape == batch.dy.shape
     return mse(y_pred, batch.y), mse(dydx_pred, batch.dy)
+
+
+def value_first_and_second_order_loss_fn(
+    model,
+    x: Array,
+    y: Array,
+    dy: Array,
+    directions: Array,
+    target_hvps: Array,
+    per_sample: bool = False,
+    rb_weights_sq: Array | None = None,
+):
+    """
+    Compute 0th-, 1st-, and (optionally Rao-Blackwellized) 2nd-order Sobolev losses
+    in a single fused forward+reverse+JVP pass over the surrogate.
+    """
+    sf = MakeScalar(model)
+    if per_sample:
+        y_pred, dy_pred, pred_hvps = value_grad_and_hvp_batch_per_input(sf, x, directions)
+    else:
+        y_pred, dy_pred, pred_hvps = value_grad_and_hvp_batch(sf, x, directions)
+
+    assert dy_pred.shape == dy.shape
+    assert pred_hvps.shape == target_hvps.shape
+
+    L0 = mse(y_pred, y)
+    L1 = mse(dy_pred, dy)
+    if rb_weights_sq is not None:
+        b, _, d = pred_hvps.shape
+        diff = pred_hvps - target_hvps
+        L2 = jnp.sum((diff**2) * rb_weights_sq[None, :, None]) / (b * d * d)
+    else:
+        L2 = mse(pred_hvps, target_hvps)
+    return L0, L1, L2
 
 
 def compute_second_order_targets(
@@ -215,48 +255,58 @@ def second_order_loss_fn(
 
 
 
-def third_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key, ref_model, U_H, k) -> Float:
+def compute_third_order_targets(x: Array, key: PRNGKeyArray, ref_model: ReferenceModel, U_H: Array, k: int):
     """
-    3rd order loss function comparing 3rd oder differential Tensor-vector products (T3VPs)
+    Select 3rd-order supervision direction pairs and compute reference target TVVPs.
+    Independent of surrogate parameters so it can be hoisted outside value_and_grad.
     """
-    x = batch.x
-    k = min(k, ref_model.n_dims)  # ensure k does not exceed the number of dimensions
+    k_eff = min(k, ref_model.n_dims)
     ref_fn = ref_model.reference_fn()
-
-    # get important direction pairs v_i w_i
+    k_sketch, k_target = jrandom.split(key)
     dirs_v, dirs_w = get_3rd_rand_SVD_directions(
-                                    ref_model=ref_model,
-                                    f=ref_fn,
-                                    x=x,
-                                    U_H=U_H,
-                                    k=k,
-                                    key=key
-                                    )
-    #rand_dirs = generate_random_vectors((k, ref_model.n_dims), key=key, normalize=True)
-    #dirs_v = rand_dirs
-    #dirs_w = rand_dirs
-
-    # T3VPs targets
+        ref_model=ref_model,
+        f=ref_fn,
+        x=x,
+        U_H=U_H,
+        k=k_eff,
+        key=k_sketch,
+    )
     target_t3vps = t3vp_batch(
         f=ref_fn,
-        inputs=x, 
+        inputs=x,
         v_dirs=dirs_v,
         w_dirs=dirs_w,
-        batch_key=key
+        batch_key=k_target,
     )
+    return dirs_v, dirs_w, target_t3vps
 
-    # T3VPs predictions
+
+def third_order_loss_fn(
+    model: eqx.nn.MLP,
+    batch: DifferentialData,
+    key,
+    ref_model,
+    U_H,
+    k,
+    precomputed_3rd: tuple | None = None,
+) -> Float:
+    """
+    3rd order loss function comparing 3rd order differential Tensor-vector products (T3VPs).
+    """
+    x = batch.x
+    if precomputed_3rd is None:
+        dirs_v, dirs_w, target_t3vps = compute_third_order_targets(x, key, ref_model, U_H, k)
+    else:
+        dirs_v, dirs_w, target_t3vps = precomputed_3rd
+
     pred_t3vps = t3vp_batch(
         f=MakeScalar(model),
-        inputs=x, 
+        inputs=x,
         v_dirs=dirs_v,
-        w_dirs=dirs_w
+        w_dirs=dirs_w,
     )
 
-    # loss
-    t3_loss = mse(pred_t3vps, target_t3vps)
-
-    return t3_loss
+    return mse(pred_t3vps, target_t3vps)
 
 
 

@@ -8,17 +8,27 @@ import equinox as eqx
 from jaxtyping import Array, PyTree, PRNGKeyArray
 from typing import Tuple
 
+from diff_ml.ad import value_grad_and_hvp_batch, value_grad_and_hvp_batch_per_input
 from diff_ml.losses.regression import (
     compute_second_order_targets,
+    compute_third_order_targets,
     first_order_loss_fn,
     second_order_loss_fn,
     standard_loss_fn,
     third_order_loss_fn,
     value_and_first_order_loss_fn,
+    value_first_and_second_order_loss_fn,
 )
-from diff_ml.losses.directions import StreamingHessianSketch
+from diff_ml.losses.directions import (
+    OnlineSubspaceState,
+    StreamingHessianSketch,
+    append_orthogonal_random_directions_per_sample,
+    init_online_subspace,
+    update_online_hessian_subspace,
+    update_online_pca_subspace,
+)
 from diff_ml.reference_models.reference_model_class import ReferenceModel
-from diff_ml.utils import mse, rmse, MakeScalar
+from diff_ml.utils import generate_random_vectors, mse, rmse, MakeScalar
 from diff_ml.approx_metrics import approx_metrics, approx_metrics_per_x
 from diff_ml.typing import DifferentialData
 
@@ -75,9 +85,29 @@ class WeightedSurrogate(eqx.Module):
 
 
 
-def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, batch_key: PRNGKeyArray, ref_model: ReferenceModel, dirs_per_x: Array | None, Svals: Array | None, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 1, precomputed_2nd: tuple | None = None):
+def total_loss_fn(
+    weighted_model: WeightedSurrogate,
+    batch: DifferentialData,
+    batch_key: PRNGKeyArray,
+    ref_model: ReferenceModel,
+    dirs_per_x: Array | None,
+    Svals: Array | None,
+    variant: str,
+    k: int,
+    p: int,
+    q: int,
+    learnable_loss_weights: bool = True,
+    do_approx_metrics: bool = False,
+    k_rand: int = 1,
+    precomputed_2nd: tuple | None = None,
+    precomputed_3rd: tuple | None = None,
+    loss_scales: Array | None = None,
+    normalize_loss_scales: bool = True,
+    fused_2nd: tuple | None = None,
+):
     """
-    combining 0th, 1st, 2nd and 3rd order losses with either equal weights or learnable weights
+    Combine 0th, 1st, 2nd and 3rd order losses with optional target-energy
+    normalization and static or uncertainty-weighted balancing.
     """
 
     model = weighted_model.base
@@ -89,6 +119,22 @@ def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, ba
 
     if variant == "value":
         L0 = standard_loss_fn(model, batch)
+    elif fused_2nd is not None and variant not in ["value", "1st"]:
+        directions_2nd, target_hvps_2nd, per_sample_2nd, rb_weights_sq, U_eval = fused_2nd
+        L0, L1, L2 = value_first_and_second_order_loss_fn(
+            model=model,
+            x=batch.x,
+            y=batch.y,
+            dy=batch.dy,
+            directions=directions_2nd,
+            target_hvps=target_hvps_2nd,
+            per_sample=per_sample_2nd,
+            rb_weights_sq=rb_weights_sq,
+        )
+        iter_data["directions"] = U_eval
+        if variant == "3rdBatchSVD":
+            u_H = U_eval
+            L3 = third_order_loss_fn(model, batch, batch_key, ref_model, u_H, k, precomputed_3rd=precomputed_3rd)
     else:
         L0, L1 = value_and_first_order_loss_fn(model, batch)
 
@@ -110,34 +156,53 @@ def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, ba
 
             if variant == "3rdBatchSVD":
                 u_H = iter_data["directions"]
-                L3 = third_order_loss_fn(model, batch, batch_key, ref_model, u_H, k)
-                
+                L3 = third_order_loss_fn(model, batch, batch_key, ref_model, u_H, k, precomputed_3rd=precomputed_3rd)
 
     #### ---- combine losses ---- ####
 
-    # base-weights accounting for constrained scalar entries per order
-    d = ref_model.n_dims
-    k_eff = min(k, d)
-    k_2nd = (
-        min(k_eff + max(k_rand, 0), d)
-        if variant in ("batchSVD", "3rdBatchSVD", "pcady", "streaming")
-        else k_eff
-    )
-    w_L0 = 1.0
-    w_L1 = float(d)
-    w_L2 = float(2 * k_2nd * d - k_2nd**2) if variant != "fullHessian" else float(d * (d + 1) / 2)
-    w_L3 = float(6 * (k_eff**2))
-    c = w_L0
-    if variant not in ["value"]:
-        c = w_L0 + w_L1
-    if variant not in ["value", "1st"]:
-        c += w_L2
-    if variant == "3rdBatchSVD":
-        c += w_L3
-    w_L0 /= c
-    w_L1 /= c
-    w_L2 /= c
-    w_L3 /= c
+    use_scale_norm = loss_scales is not None and normalize_loss_scales and learnable_loss_weights
+    if use_scale_norm:
+        L0 = L0 / loss_scales[0]
+        if variant != "value":
+            L1 = L1 / loss_scales[1]
+        if variant not in ["value", "1st"]:
+            L2 = L2 / loss_scales[2]
+        if variant == "3rdBatchSVD":
+            L3 = L3 / loss_scales[3]
+
+        if variant == "value":
+            w_L0, w_L1, w_L2, w_L3 = 1.0, 0.0, 0.0, 0.0
+        elif variant == "1st":
+            w_L0, w_L1, w_L2, w_L3 = 0.5, 0.5, 0.0, 0.0
+        elif variant == "3rdBatchSVD":
+            w_L0, w_L1, w_L2, w_L3 = 0.25, 0.25, 0.25, 0.25
+        else:
+            w_L0, w_L1, w_L2, w_L3 = 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0
+    else:
+        # structural base-weights accounting for constrained scalar entries per order
+        d = ref_model.n_dims
+        k_eff = min(k, d)
+        k_2nd = (
+            min(k_eff + max(k_rand, 0), d)
+            if variant in ("batchSVD", "3rdBatchSVD", "pcady", "streaming")
+            else k_eff
+        )
+        w_L0 = 1.0
+        w_L1 = float(d)
+        is_full_scale_l2 = variant == "fullHessian" or (fused_2nd is not None and fused_2nd[3] is not None)
+        w_L2 = float(d * (d + 1) / 2) if is_full_scale_l2 else float(2 * k_2nd * d - k_2nd**2)
+        w_L3 = float(6 * (k_eff**2))
+        c = w_L0
+        if variant not in ["value"]:
+            c = w_L0 + w_L1
+        if variant not in ["value", "1st"]:
+            c += w_L2
+        if variant == "3rdBatchSVD":
+            c += w_L3
+        w_L0 /= c
+        w_L1 /= c
+        w_L2 /= c
+        w_L3 /= c
    
     if not learnable_loss_weights:
         if variant == "value":
@@ -190,61 +255,168 @@ def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, ba
 
 
 
-def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 1):
+def make_train_step(
+    ref_model: ReferenceModel,
+    optim,
+    batch_size: int,
+    variant: str,
+    k: int,
+    p: int,
+    q: int,
+    learnable_loss_weights: bool = True,
+    do_approx_metrics: bool = False,
+    k_rand: int = 1,
+    normalize_loss_scales: bool = True,
+):
     """
     Create a JIT-compiled training step function, closing over all static parameters.
     """
+    d = ref_model.n_dims
+    k_eff = min(k, d)
+    n_rand = min(max(k_rand, 0), d - k_eff)
+    use_rb_online = (variant in ("batchSVD", "3rdBatchSVD") and n_rand > 0) or (variant == "pcady")
+    use_scale_norm = normalize_loss_scales and learnable_loss_weights
+    ref_fn = ref_model.reference_fn()
 
     @eqx.filter_jit
-    def train_step(weighted_model: WeightedSurrogate, sketch: StreamingHessianSketch | None, opt_state: PyTree, batch_key: PRNGKeyArray) -> Tuple[WeightedSurrogate, PyTree, jnp.ndarray, dict, StreamingHessianSketch | None]:
-        
-        # Split into disjoint PRNG streams for sampling, sketching, target HVPs, and 3rd-order
+    def train_step(
+        weighted_model: WeightedSurrogate,
+        sketch: StreamingHessianSketch | None,
+        opt_state: PyTree,
+        batch_key: PRNGKeyArray,
+        subspace_state: OnlineSubspaceState | None,
+        scales_ema: Array,
+        step_idx: Array,
+    ) -> Tuple[WeightedSurrogate, PyTree, jnp.ndarray, dict, StreamingHessianSketch | None, OnlineSubspaceState | None, Array, Array]:
+        # Split into disjoint PRNG streams for sampling, sketching/probing, target AD/MC, and 3rd-order
         k_sample, k_sketch, k_target, k_3rd = jrandom.split(batch_key, 4)
-
-        # get new batch of data from reference model
-        batch = ref_model.sample(k_sample, batch_size, order=1)
+        x_sampled = ref_model.sample_inputs(k_sample, batch_size)
 
         sketch_dirs = None
         sketch_svals = None
-        # update sketch and pass directions for loss
         if variant == "streaming":
             if sketch is None:
-                raise ValueError("sketch must be provided for \'streaming\' variant")
+                raise ValueError("sketch must be provided for 'streaming' variant")
+            x_for_sketch = x_sampled if x_sampled is not None else ref_model.sample(k_sample, batch_size, order=1).x
+            sketch, sketch_dirs, sketch_svals = sketch.update_batch(x_for_sketch, k_sketch)
 
-            sketch, sketch_dirs, sketch_svals = sketch.update_batch(batch.x, k_sketch)
-
-        # Hoist reference direction selection & target HVPs outside value_and_grad
+        fused_2nd = None
         precomputed_2nd = None
+        precomputed_3rd = None
         approx_metrics_ref = None
-        if variant not in ["value", "1st"]:
-            precomputed_2nd = compute_second_order_targets(
-                batch=batch,
-                key=k_sketch,
-                ref_model=ref_model,
-                streaming_dirs=sketch_dirs,
-                variant=variant,
-                k=k,
-                p=p,
-                q=q,
-                k_rand=k_rand,
-                target_key=k_target,
-            )
-            if variant != "fullHessian" and do_approx_metrics:
-                u_H = precomputed_2nd[3]["directions"]
-                if variant in ("batchSVD", "random", "3rdBatchSVD", "pcady", "streaming"):
-                    approx_metrics_ref = approx_metrics(
-                        fn=ref_model.reference_fn(),
-                        x=batch.x,
-                        U_dirs=u_H,
-                        batch_key=k_target,
-                    )
-                elif variant == "perXSVD":
-                    approx_metrics_ref = approx_metrics_per_x(
-                        fn=ref_model.reference_fn(),
-                        x=batch.x,
-                        dirs_per_x=u_H,
-                        batch_key=k_target,
-                    )
+        used_online_rb = False
+
+        c0_b = jnp.array(0.0)
+        c1_b = jnp.array(0.0)
+        c2_b = jnp.array(0.0)
+        c3_b = jnp.array(0.0)
+
+        if x_sampled is not None and variant not in ("perXSVD", "streaming") and (
+            variant in ("value", "1st", "random", "fullHessian") or use_rb_online
+        ):
+            if variant == "value":
+                keys_mc = jrandom.split(k_target, batch_size)
+                y = vmap(ref_fn)(x_sampled, keys_mc)
+                dy = jnp.zeros_like(x_sampled)
+                batch = DifferentialData(order=1, x=x_sampled, y=y, dy=dy)
+                c0_b = jnp.var(y)
+            elif variant == "1st":
+                keys_mc = jrandom.split(k_target, batch_size)
+                y, dy = vmap(jax.value_and_grad(ref_fn))(x_sampled, keys_mc)
+                batch = DifferentialData(order=1, x=x_sampled, y=y, dy=dy)
+                c0_b = jnp.var(y)
+                c1_b = jnp.mean(dy**2)
+            elif use_rb_online:
+                used_online_rb = True
+                if subspace_state is None:
+                    raise ValueError("subspace_state must be provided for online RB direction selection")
+                dirs = append_orthogonal_random_directions_per_sample(
+                    subspace_state.U,
+                    batch_size=batch_size,
+                    k_rand=n_rand,
+                    key=k_sketch,
+                )
+                y, dy, target_hvps = value_grad_and_hvp_batch_per_input(
+                    f=ref_fn,
+                    inputs=x_sampled,
+                    directions=dirs,
+                    batch_key=k_target,
+                )
+                batch = DifferentialData(order=1, x=x_sampled, y=y, dy=dy)
+                if n_rand > 0:
+                    rb_weights_sq = jnp.concatenate([jnp.ones(k_eff), jnp.full(n_rand, (d - k_eff) / n_rand)])
+                    c2_b = jnp.sum((target_hvps**2) * rb_weights_sq[None, :, None]) / (batch_size * d * d)
+                else:
+                    rb_weights_sq = None
+                    c2_b = jnp.mean(target_hvps**2)
+                c0_b = jnp.var(y)
+                c1_b = jnp.mean(dy**2)
+                U_eval = subspace_state.U
+                fused_2nd = (dirs, target_hvps, True, rb_weights_sq, U_eval)
+            else:
+                if variant == "random":
+                    dirs = generate_random_vectors((k_eff, d), key=k_sketch, normalize=True)
+                else:
+                    dirs = jnp.eye(d)
+                y, dy, target_hvps = value_grad_and_hvp_batch(
+                    f=ref_fn,
+                    inputs=x_sampled,
+                    directions=dirs,
+                    batch_key=k_target,
+                )
+                batch = DifferentialData(order=1, x=x_sampled, y=y, dy=dy)
+                c0_b = jnp.var(y)
+                c1_b = jnp.mean(dy**2)
+                c2_b = jnp.mean(target_hvps**2)
+                U_eval = dirs
+                fused_2nd = (dirs, target_hvps, False, None, U_eval)
+        else:
+            batch = ref_model.sample(k_sample, batch_size, order=1)
+            c0_b = jnp.var(batch.y)
+            if variant != "value":
+                c1_b = jnp.mean(batch.dy**2)
+            if variant not in ["value", "1st"]:
+                precomputed_2nd = compute_second_order_targets(
+                    batch=batch,
+                    key=k_sketch,
+                    ref_model=ref_model,
+                    streaming_dirs=sketch_dirs,
+                    variant=variant,
+                    k=k,
+                    p=p,
+                    q=q,
+                    k_rand=k_rand,
+                    target_key=k_target,
+                )
+                c2_b = jnp.mean(precomputed_2nd[2] ** 2)
+                U_eval = precomputed_2nd[3]["directions"]
+
+        if variant not in ["value", "1st"] and variant != "fullHessian" and do_approx_metrics:
+            if variant == "perXSVD":
+                approx_metrics_ref = approx_metrics_per_x(
+                    fn=ref_fn,
+                    x=batch.x,
+                    dirs_per_x=U_eval,
+                    batch_key=k_target,
+                )
+            else:
+                approx_metrics_ref = approx_metrics(
+                    fn=ref_fn,
+                    x=batch.x,
+                    U_dirs=U_eval,
+                    batch_key=k_target,
+                )
+
+        if variant == "3rdBatchSVD":
+            precomputed_3rd = compute_third_order_targets(batch.x, k_3rd, ref_model, U_eval, k)
+            c3_b = jnp.mean(precomputed_3rd[2] ** 2)
+
+        batch_scales = jnp.array([c0_b, c1_b, c2_b, c3_b])
+        has_signal = batch_scales > 0.0
+        alpha_s = jnp.where(scales_ema == 0.0, 1.0, 0.05)
+        scales_new = jnp.where(has_signal, (1.0 - alpha_s) * scales_ema + alpha_s * batch_scales, scales_ema)
+        safe_scales = jnp.where(scales_new > 1e-10, scales_new, 1.0)
+        loss_scales = jax.lax.stop_gradient(safe_scales) if use_scale_norm else jnp.ones(4)
 
         # total loss and gradients (differentiates strictly through surrogate & UncertaintyWeighter)
         (loss_value, iteration_data), grads = eqx.filter_value_and_grad(
@@ -264,6 +436,10 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
             do_approx_metrics,
             k_rand,
             precomputed_2nd,
+            precomputed_3rd,
+            loss_scales,
+            normalize_loss_scales,
+            fused_2nd,
         )
         if approx_metrics_ref is not None:
             iteration_data = {**iteration_data, "approximation metrics ref": approx_metrics_ref}
@@ -271,7 +447,26 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
         # optimizer step
         updates, opt_state = optim.update(grads, opt_state, weighted_model)
         weighted_model = eqx.apply_updates(weighted_model, updates)
-        return weighted_model, opt_state, loss_value, iteration_data, sketch
+
+        # Lagged online subspace update using already-computed reference HVPs or gradients
+        if used_online_rb:
+            if variant in ("batchSVD", "3rdBatchSVD"):
+                subspace_state = update_online_hessian_subspace(
+                    subspace_state,
+                    target_hvps=target_hvps,
+                    dirs_seed=dirs[0],
+                    k=k_eff,
+                    n_rand=n_rand,
+                )
+            elif variant == "pcady":
+                subspace_state = update_online_pca_subspace(
+                    subspace_state,
+                    dy=dy,
+                    dirs_seed=dirs[0],
+                    k=k_eff,
+                )
+
+        return weighted_model, opt_state, loss_value, iteration_data, sketch, subspace_state, scales_new, step_idx + 1
 
     return train_step
 
@@ -297,6 +492,7 @@ def train(
     do_approx_metrics: bool = False,
     do_test_eval: bool = True,
     k_rand: int = 1,
+    normalize_loss_scales: bool = True,
 ) -> Tuple[WeightedSurrogate, list[dict], StreamingHessianSketch | None, float]:
     """
     Train the model and evaluate on test data at the end of each epoch.
@@ -309,8 +505,31 @@ def train(
     weighted_model = WeightedSurrogate(base=model)
     
     # setup training
-    train_step = make_train_step(ref_model, optim, batch_size, variant, k, p, q, learnable_loss_weights, do_approx_metrics, k_rand=k_rand)
+    train_step = make_train_step(
+        ref_model,
+        optim,
+        batch_size,
+        variant,
+        k,
+        p,
+        q,
+        learnable_loss_weights,
+        do_approx_metrics,
+        k_rand=k_rand,
+        normalize_loss_scales=normalize_loss_scales,
+    )
     opt_state = optim.init(eqx.filter(weighted_model, eqx.is_array))
+    d = ref_model.n_dims
+    k_eff = min(k, d)
+    n_rand = min(max(k_rand, 0), d - k_eff)
+    use_rb_online = (variant in ("batchSVD", "3rdBatchSVD") and n_rand > 0) or (variant == "pcady")
+    subspace_state = (
+        init_online_subspace(d, k_eff, jrandom.fold_in(ref_model.key_train, 999))
+        if use_rb_online
+        else None
+    )
+    scales_ema = jnp.zeros(4)
+    step_idx = jnp.array(0, dtype=jnp.int32)
     train_loss = jnp.zeros(1)
     n_steps = n_epochs * n_batches_per_epoch
     print(f"Training for {n_epochs} epochs with {n_batches_per_epoch} batches per epoch and batch size {batch_size}.")
@@ -333,7 +552,9 @@ def train(
 
             # track execution time per batch / train step
             t0 = time.perf_counter()
-            weighted_model, opt_state, train_loss, iteration_data, sketch = train_step(weighted_model, sketch, opt_state, batch_key)
+            weighted_model, opt_state, train_loss, iteration_data, sketch, subspace_state, scales_ema, step_idx = train_step(
+                weighted_model, sketch, opt_state, batch_key, subspace_state, scales_ema, step_idx
+            )
             _ = jax.block_until_ready(train_loss)
             t1 = time.perf_counter()
             if i >= n_batches_per_epoch: # skip first two epochs for timing
