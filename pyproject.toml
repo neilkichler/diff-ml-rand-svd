@@ -3,7 +3,7 @@ name = "diff-ml"
 dynamic = ["version"]
 description = "Differential Machine Learning for Jax"
 readme = "README.md"
-requires-python = ">=3.9, <3.12"
+requires-python = ">=3.11"
 keywords = [
     "jax",
     "differential-machine-learning",
@@ -21,9 +21,9 @@ classifiers = [
   "Intended Audience :: Information Technology",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python",
-  "Programming Language :: Python :: 3.9",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering",
 ]
 dependencies = [
@@ -33,6 +33,17 @@ dependencies = [
     "jaxtyping>=0.2.20",
     "optax>=0.1.7",
     "tqdm>=4.66.4",
+    "matplotlib>=3.7.1",
+    "typing-extensions",
+]
+
+[project.optional-dependencies]
+cuda12 = [
+    "jax[cuda12]>=0.4.16",
+]
+mnist = [
+    "tensorflow-datasets",
+    "tensorflow",
 ]
 
 [project.urls]
@@ -49,53 +60,19 @@ path = "diff_ml/__about__.py"
 include = ["diff_ml/*"]
 
 [tool.hatch.envs.default]
-python = "3.9"
+installer = "uv"
 
-[tool.hatch.envs.example]
-dependencies = [
-  "matplotlib>=3.7.1",
-]
+[tool.hatch.envs.gpu]
+features = ["cuda12"]
 
-[tool.hatch.envs.test]
-dependencies = [
-  "beartype",
-  "coverage[toml]>=6.5",
-  "pytest",
-  "tensorflow",
-  "tensorflow-datasets",
-  "datasets>=2.14.1",
-]
-
-[tool.hatch.envs.test.scripts]
-test = "pytest {args:tests}"
-test-cov = "coverage run -m pytest {args:tests}"
-cov-report = [
-  "- coverage combine",
-  "coverage report",
-]
-cov = [
-  "test-cov",
-  "cov-report",
-]
-
-[[tool.hatch.envs.test.matrix]]
-python = ["3.9", "3.10", "3.11"]
+[tool.hatch.envs.hatch-build]
+installer = "uv"
 
 [tool.pytest.ini_options]
 addopts = "--jaxtyping-packages=diff_ml,equinox,beartype.beartype(conf=beartype.BeartypeConf(strategy=beartype.BeartypeStrategy.On))"
 
-[tool.hatch.envs.lint]
-detached = true
-dependencies = [
-  "ruff>=0.0.243",
-]
-[tool.hatch.envs.lint.scripts]
-fmt = [
-  "ruff check --fix {args:.}",
-]
-
 [tool.ruff]
-target-version = "py39"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]

@@ -11,7 +11,6 @@ from diff_ml.reference_models.reference_model_class import ReferenceModel
 from diff_ml.typing import DifferentialData
 
 import optax
-import tensorflow_datasets as tfds
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 
@@ -101,6 +100,14 @@ class MNIST_ref(ReferenceModel):
 
 
     def load_mnist(self):
+        try:
+            import tensorflow_datasets as tfds
+        except ImportError as exc:
+            raise ImportError(
+                "MNIST_ref requires 'tensorflow-datasets' (and 'tensorflow'). "
+                "Install with: pip install 'diff-ml[mnist]'"
+            ) from exc
+
         print("Loading MNIST dataset...")
         # load entire train & test splits as NumPy arrays
         ds = tfds.load("mnist", split=["train", "test"],
