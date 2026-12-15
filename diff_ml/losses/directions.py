@@ -105,6 +105,27 @@ def get_rand_SVD_directions(
     return dirs, eval_dir, k_dir, S_var
 
 
+def append_orthogonal_random_directions(U_k, k_rand: int, key: PRNGKeyArray):
+    """
+    Augment orthonormal sketched directions U_k (k, d) with min(k_rand, d - k)
+    fresh random unit directions orthonormalized in the orthogonal complement
+    of span(U_k) to regularize null-space / residual curvature.
+    """
+    k, d = U_k.shape
+    n_rand = min(max(k_rand, 0), d - k)
+    if n_rand <= 0:
+        return U_k
+
+    R = jax.random.normal(key, shape=(n_rand, d))
+    # Two-pass projection onto span(U_k)^perp for FP32 orthogonality on GPU
+    proj1 = jnp.matmul(R, U_k.T, precision=jax.lax.Precision.HIGHEST)
+    R_perp = R - jnp.matmul(proj1, U_k, precision=jax.lax.Precision.HIGHEST)
+    proj2 = jnp.matmul(R_perp, U_k.T, precision=jax.lax.Precision.HIGHEST)
+    R_perp = R_perp - jnp.matmul(proj2, U_k, precision=jax.lax.Precision.HIGHEST)
+    Q_perp, _ = jnp.linalg.qr(R_perp.T, mode="reduced")  # (d, n_rand)
+    return jnp.concatenate([U_k, Q_perp.T], axis=0)      # (k + n_rand, d)
+
+
 
 
 

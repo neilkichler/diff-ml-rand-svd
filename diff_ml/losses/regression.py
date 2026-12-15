@@ -9,7 +9,13 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from diff_ml.typing import DifferentialData
 from diff_ml.reference_models.reference_model_class import ReferenceModel
 from diff_ml.utils import mse, MakeScalar, generate_random_vectors
-from diff_ml.losses.directions import get_rand_SVD_directions, get_rand_SVD_directions_per_x, get_3rd_rand_SVD_directions, PCA_of_dydx_directions
+from diff_ml.losses.directions import (
+    PCA_of_dydx_directions,
+    append_orthogonal_random_directions,
+    get_3rd_rand_SVD_directions,
+    get_rand_SVD_directions,
+    get_rand_SVD_directions_per_x,
+)
 from diff_ml.ad import hvp_batch, t3vp_batch, hvp_batch_per_input
 
 
@@ -40,7 +46,7 @@ def first_order_loss_fn(model, batch: DifferentialData):
 
 
 @eqx.filter_jit
-def second_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key: PRNGKeyArray, ref_model: ReferenceModel, streaming_dirs: Array | None, streaming_svals: Array | None, variant: str, k: int, p: int, q: int):
+def second_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key: PRNGKeyArray, ref_model: ReferenceModel, streaming_dirs: Array | None, streaming_svals: Array | None, variant: str, k: int, p: int, q: int, k_rand: int = 0):
     """
     2nd order loss function with different ways to get directions to compare HVPs into.
     """
@@ -110,6 +116,11 @@ def second_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key: PRNGKe
         mode = "batch_averaged"
         directions = streaming_dirs
         iteration_data["directions"] = streaming_dirs
+
+    if mode == "batch_averaged" and variant in ("batchSVD", "3rdBatchSVD", "pcady", "streaming") and k_rand > 0:
+        key, rand_dir_key = jrandom.split(key)
+        directions = append_orthogonal_random_directions(directions, k_rand=k_rand, key=rand_dir_key)
+        iteration_data["directions"] = directions
         
 
 
