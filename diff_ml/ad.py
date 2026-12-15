@@ -104,6 +104,54 @@ def hvp_batch_per_input(f, inputs, directions, batch_key=None):
             _, jvp_fn = jax.linearize(lambda x_: eqx.filter_grad(f)(x_), x)
             return jax.vmap(jvp_fn)(v_is)  # (k, d)
         return jax.vmap(hvp_one_point_, in_axes=(0, 0))(inputs, directions)  # (b, k, d)
+
+
+def value_grad_and_hvp_batch(f, inputs, directions, batch_key=None):
+    """
+    Compute (value, gradient, HVPs) in a single fused forward+reverse+JVP pass
+    for shared directions of shape (k, d).
+    """
+    if batch_key is not None:
+        b = inputs.shape[0]
+        keys = jax.random.split(batch_key, b)
+
+        def one_point(x, key):
+            (y, dy), jvp_fn = jax.linearize(lambda x_: eqx.filter_value_and_grad(f)(x_, key), x)
+            _, hvps = jax.vmap(jvp_fn)(directions)  # (k, d)
+            return y, dy, hvps
+
+        return jax.vmap(one_point, in_axes=(0, 0))(inputs, keys)
+    else:
+        def one_point_(x):
+            (y, dy), jvp_fn = jax.linearize(eqx.filter_value_and_grad(f), x)
+            _, hvps = jax.vmap(jvp_fn)(directions)  # (k, d)
+            return y, dy, hvps
+
+        return jax.vmap(one_point_, in_axes=0)(inputs)
+
+
+def value_grad_and_hvp_batch_per_input(f, inputs, directions, batch_key=None):
+    """
+    Compute (value, gradient, HVPs) in a single fused forward+reverse+JVP pass
+    for per-input directions of shape (b, k, d).
+    """
+    if batch_key is not None:
+        b = inputs.shape[0]
+        keys = jax.random.split(batch_key, b)
+
+        def one_point(x, v_is, key):
+            (y, dy), jvp_fn = jax.linearize(lambda x_: eqx.filter_value_and_grad(f)(x_, key), x)
+            _, hvps = jax.vmap(jvp_fn)(v_is)  # (k, d)
+            return y, dy, hvps
+
+        return jax.vmap(one_point, in_axes=(0, 0, 0))(inputs, directions, keys)
+    else:
+        def one_point_(x, v_is):
+            (y, dy), jvp_fn = jax.linearize(eqx.filter_value_and_grad(f), x)
+            _, hvps = jax.vmap(jvp_fn)(v_is)  # (k, d)
+            return y, dy, hvps
+
+        return jax.vmap(one_point_, in_axes=(0, 0))(inputs, directions)
     
 
 

@@ -247,6 +247,14 @@ class MNIST_ref(ReferenceModel):
     
 
 
+    def sample_inputs(self, key: PRNGKeyArray, n_samples: int) -> Array:
+        """Sample flattened training image vectors x of shape (n_samples, n_dims)."""
+        if n_samples > self.train_imgs.shape[0]:
+            raise ValueError("Requested number of samples exceeds available train set size.")
+        indices = jnp.arange(self.train_imgs.shape[0])
+        perm = random.permutation(key, indices)[:n_samples]
+        return self.train_imgs[perm].reshape(n_samples, -1)
+
     def sample(self, key: PRNGKeyArray, n_samples: int, order: int = 1) -> DifferentialData:
 
         if n_samples > self.train_imgs.shape[0]:

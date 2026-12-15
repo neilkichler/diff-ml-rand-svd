@@ -155,6 +155,11 @@ class Analytic(ReferenceModel):
 
 
 
+    def sample_inputs(self, key: PRNGKeyArray, n_samples: int) -> Array:
+        """Sample normalized input vectors x of shape (n_samples, n_dims)."""
+        x = jax.random.uniform(key, (n_samples, self.n_dims), minval=self.min_x, maxval=self.max_x)
+        return normalize(x, self.x_mean, self.x_std)
+
     def sample(self, key: PRNGKeyArray, n_samples=256, order=1) -> DifferentialData:    
         
         # uniformly sample inputs over [minx, maxx] range

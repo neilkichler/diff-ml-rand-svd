@@ -353,6 +353,13 @@ class Heston(ReferenceModel):
 
 
 
+    def sample_inputs(self, key: PRNGKeyArray, n_samples: int) -> Array:
+        """Sample normalized initial state vectors x of shape (n_samples, n_dims)."""
+        S0s, v0s = self.sample_initial_states(key, n_samples)
+        initial_states = jnp.stack([S0s, v0s], axis=-1)
+        x_normalized = normalize(initial_states, self.x_mean, self.x_std)
+        return x_normalized.reshape(n_samples, -1)
+
     def sample(self, key: PRNGKeyArray, n_samples: int, order: int=1) -> DifferentialData:    
         
         S0s, v0s = self.sample_initial_states(key, n_samples)

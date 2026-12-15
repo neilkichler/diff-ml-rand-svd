@@ -237,21 +237,20 @@ class Bachelier(ReferenceModel):
 
 
 
+    def sample_inputs(self, key: PRNGKeyArray, n_samples: int) -> Array:
+        """Sample initial forward vectors x of shape (n_samples, n_dims)."""
+        spots_0 = jnp.repeat(1.0, self.n_dims)
+        t_delta = self.t_maturity - self.t_exposure
+        chol_0 = self.chol * self.vol_mult * jnp.sqrt(self.t_exposure / t_delta)
+        normals_x = jrandom.normal(key, shape=(n_samples, self.n_dims))
+        return spots_0 + normals_x @ chol_0.T
+
     def sample(self, key:PRNGKeyArray, n_samples:int, order=1) -> DifferentialData:
         """
         Sample n_samples inputs and return the corresponding (analytic or MC) outputs and derivatives up to the specified order.
         """
-
-        spots_0 = jnp.repeat(1.0, self.n_dims)
-        t_delta = self.t_maturity - self.t_exposure
-        # increase vols for simulation of xs so we have more samples in the wings
-        chol_0 = self.chol * self.vol_mult * jnp.sqrt(self.t_exposure / t_delta)
-        # fresh batch key for S0, fixed key for paths
         key, subkey = jrandom.split(key)
-        normals_x = jrandom.normal(subkey, shape=(n_samples, self.n_dims))
-        paths_0 = normals_x @ chol_0.T
-        x = spots_0 + paths_0
-        
+        x = self.sample_inputs(subkey, n_samples)
 
         keys = jrandom.split(key, n_samples)
         value_and_grad_fn = jax.vmap(jax.value_and_grad(self.reference_fn()))

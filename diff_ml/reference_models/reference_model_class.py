@@ -30,6 +30,14 @@ class ReferenceModel(ABC):
         Sample n_samples from the reference model's input distribution and return the corresponding outputs and derivatives up to the specified order.
         """
         pass
+
+    def sample_inputs(self, key: PRNGKeyArray, n_samples: int) -> Array | None:
+        """
+        Optionally sample only normalized input coordinates x of shape (n_samples, n_dims)
+        without differentiating the reference function. Custom subclasses that do not
+        override this return None and fall back to sample(..., order=1).
+        """
+        return None
     
     
     @abstractmethod
