@@ -49,17 +49,15 @@ def hvp_batch(f, inputs, directions, batch_key=None):
         keys = jax.random.split(batch_key, b)
 
         def hvp_one_point(x, key):
-            def hvp_v(v):
-                return hvp(f, x, v, key)
-            return jax.vmap(hvp_v)(directions) # (k, d)
+            _, jvp_fn = jax.linearize(lambda x_: eqx.filter_grad(f)(x_, key), x)
+            return jax.vmap(jvp_fn)(directions)  # (k, d)
         return jax.vmap(hvp_one_point, in_axes=(0, 0))(inputs, keys)  # (b, k, d)
 
     else:
         def hvp_one_point_(x):
-            def hvp_v(v):
-                return hvp(f, x, v)
-            return jax.vmap(hvp_v)(directions) # (k, d)
-        return jax.vmap(hvp_one_point_, in_axes=0)(inputs) # (b, k, d)
+            _, jvp_fn = jax.linearize(lambda x_: eqx.filter_grad(f)(x_), x)
+            return jax.vmap(jvp_fn)(directions)  # (k, d)
+        return jax.vmap(hvp_one_point_, in_axes=0)(inputs)  # (b, k, d)
     
 
 
@@ -95,18 +93,16 @@ def hvp_batch_per_input(f, inputs, directions, batch_key=None):
     if batch_key is not None:
         b = inputs.shape[0]
         keys = jax.random.split(batch_key, b)
-            
+
         def hvp_one_point(x, v_is, key):
-            def hvp_v(v):
-                return hvp(f, x, v, key)
-            return jax.vmap(hvp_v)(v_is) # (k, d)
+            _, jvp_fn = jax.linearize(lambda x_: eqx.filter_grad(f)(x_, key), x)
+            return jax.vmap(jvp_fn)(v_is)  # (k, d)
         return jax.vmap(hvp_one_point, in_axes=(0, 0, 0))(inputs, directions, keys)  # (b, k, d)
-    
+
     else:
         def hvp_one_point_(x, v_is):
-            def hvp_v(v):
-                return hvp(f, x, v)
-            return jax.vmap(hvp_v)(v_is) # (k, d)
+            _, jvp_fn = jax.linearize(lambda x_: eqx.filter_grad(f)(x_), x)
+            return jax.vmap(jvp_fn)(v_is)  # (k, d)
         return jax.vmap(hvp_one_point_, in_axes=(0, 0))(inputs, directions)  # (b, k, d)
     
 

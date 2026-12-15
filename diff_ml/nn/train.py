@@ -8,7 +8,14 @@ import equinox as eqx
 from jaxtyping import Array, PyTree, PRNGKeyArray
 from typing import Tuple
 
-from diff_ml.losses.regression import standard_loss_fn, first_order_loss_fn, second_order_loss_fn, third_order_loss_fn
+from diff_ml.losses.regression import (
+    compute_second_order_targets,
+    first_order_loss_fn,
+    second_order_loss_fn,
+    standard_loss_fn,
+    third_order_loss_fn,
+    value_and_first_order_loss_fn,
+)
 from diff_ml.losses.directions import StreamingHessianSketch
 from diff_ml.reference_models.reference_model_class import ReferenceModel
 from diff_ml.utils import mse, rmse, MakeScalar
@@ -68,47 +75,42 @@ class WeightedSurrogate(eqx.Module):
 
 
 
-def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, batch_key: PRNGKeyArray, ref_model: ReferenceModel, dirs_per_x: Array | None, Svals: Array | None, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 0):
+def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, batch_key: PRNGKeyArray, ref_model: ReferenceModel, dirs_per_x: Array | None, Svals: Array | None, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 0, precomputed_2nd: tuple | None = None):
     """
     combining 0th, 1st, 2nd and 3rd order losses with either equal weights or learnable weights
     """
 
     model = weighted_model.base
-    
-    
-    L0 = standard_loss_fn(model, batch) 
+
     L1 = 0.0
     L2 = 0.0
     L3 = 0.0
     iter_data = {}
 
-    if not variant == "value":
-        L1 = first_order_loss_fn(model, batch)
-        
+    if variant == "value":
+        L0 = standard_loss_fn(model, batch)
+    else:
+        L0, L1 = value_and_first_order_loss_fn(model, batch)
+
         if variant not in ["value", "1st"]:
-            (L2, iter_data) = second_order_loss_fn(model, batch, batch_key, ref_model, dirs_per_x, Svals, variant, k, p, q, k_rand=k_rand)
-            
-            # approximation metrics for 2nd order
-            if not variant == "fullHessian" and do_approx_metrics:
-                u_H = iter_data["directions"]
-                if variant in ("batchSVD", "random", "3rdBatchSVD", "pcady", "streaming"):
-                    iter_data["approximation metrics ref"] = approx_metrics(
-                                                               fn=ref_model.reference_fn(),
-                                                               x=batch.x, 
-                                                               U_dirs=u_H,
-                                                               batch_key=batch_key
-                                                               )
-                if variant in ("perXSVD"):
-                    iter_data["approximation metrics ref"] = approx_metrics_per_x(
-                                                               fn=ref_model.reference_fn(),
-                                                               x=batch.x, 
-                                                               dirs_per_x=u_H,
-                                                               batch_key=batch_key
-                                                               )
-            
+            (L2, iter_data) = second_order_loss_fn(
+                model,
+                batch,
+                batch_key,
+                ref_model,
+                dirs_per_x,
+                Svals,
+                variant,
+                k,
+                p,
+                q,
+                k_rand=k_rand,
+                precomputed=precomputed_2nd,
+            )
+
             if variant == "3rdBatchSVD":
                 u_H = iter_data["directions"]
-                L3  = third_order_loss_fn(model, batch, batch_key, ref_model, u_H, k)
+                L3 = third_order_loss_fn(model, batch, batch_key, ref_model, u_H, k)
                 
 
     #### ---- combine losses ---- ####
@@ -205,12 +207,62 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
         if variant == "streaming":
             if sketch is None:
                 raise ValueError("sketch must be provided for \'streaming\' variant")
-            
+
             sketch, sketch_dirs, sketch_svals = sketch.update_batch(batch.x, batch_key)
-        # total loss and gradients
+
+        # Hoist reference direction selection & target HVPs outside value_and_grad
+        precomputed_2nd = None
+        approx_metrics_ref = None
+        if variant not in ["value", "1st"]:
+            precomputed_2nd = compute_second_order_targets(
+                batch=batch,
+                key=batch_key,
+                ref_model=ref_model,
+                streaming_dirs=sketch_dirs,
+                variant=variant,
+                k=k,
+                p=p,
+                q=q,
+                k_rand=k_rand,
+            )
+            if variant != "fullHessian" and do_approx_metrics:
+                u_H = precomputed_2nd[3]["directions"]
+                if variant in ("batchSVD", "random", "3rdBatchSVD", "pcady", "streaming"):
+                    approx_metrics_ref = approx_metrics(
+                        fn=ref_model.reference_fn(),
+                        x=batch.x,
+                        U_dirs=u_H,
+                        batch_key=batch_key,
+                    )
+                elif variant == "perXSVD":
+                    approx_metrics_ref = approx_metrics_per_x(
+                        fn=ref_model.reference_fn(),
+                        x=batch.x,
+                        dirs_per_x=u_H,
+                        batch_key=batch_key,
+                    )
+
+        # total loss and gradients (differentiates strictly through surrogate & UncertaintyWeighter)
         (loss_value, iteration_data), grads = eqx.filter_value_and_grad(
             total_loss_fn, has_aux=True
-        )(weighted_model, batch, batch_key, ref_model, sketch_dirs, sketch_svals, variant, k, p, q, learnable_loss_weights, do_approx_metrics, k_rand)
+        )(
+            weighted_model,
+            batch,
+            batch_key,
+            ref_model,
+            sketch_dirs,
+            sketch_svals,
+            variant,
+            k,
+            p,
+            q,
+            learnable_loss_weights,
+            do_approx_metrics,
+            k_rand,
+            precomputed_2nd,
+        )
+        if approx_metrics_ref is not None:
+            iteration_data = {**iteration_data, "approximation metrics ref": approx_metrics_ref}
 
         # optimizer step
         updates, opt_state = optim.update(grads, opt_state, weighted_model)

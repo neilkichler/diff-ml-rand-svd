@@ -14,32 +14,35 @@ from dataclasses import replace
 
 # credit Neil Kichler
 # apply PCA to first-order gradients of the reference model
-@eqx.filter_jit
 def PCA_of_dydx_directions(dydx, kappa=0.95, normalize=True):
-    # dydx: (b, d)
+    """Compute principal directions of batch gradients dydx of shape (b, d)."""
+    b, d = dydx.shape
+    centered = dydx - jnp.mean(dydx, axis=0, keepdims=True)
 
-    dydx_means = jnp.mean(dydx, axis=0)
-    tiled_dydx_used_means = jnp.tile(dydx_means, (dydx.shape[0], 1))
-    dydx_used_mean_adjusted = dydx - tiled_dydx_used_means
-    U, S, VT = jnp.linalg.svd(dydx_used_mean_adjusted, full_matrices=False)
-    
-    pca_directions = jnp.diag(S) @ VT
+    if d <= b:
+        gram = jnp.matmul(centered.T, centered, precision=jax.lax.Precision.HIGHEST)  # (d, d)
+        evals, evecs = jnp.linalg.eigh(gram)  # ascending
+        evals = jnp.maximum(evals[::-1], 0.0)
+        VT = evecs[:, ::-1].T                 # (d, d), strictly orthonormal rows
+    else:
+        _, S, VT = jnp.linalg.svd(centered, full_matrices=False)
+        evals = S**2
 
     if normalize:
-        pca_directions = safe_normalize_vectors(pca_directions, axis=-1)
+        pca_directions = VT
+    else:
+        pca_directions = jnp.sqrt(evals)[:, None] * VT
 
     # select PCs that account for kappa% of variance
-    # singular values scaled to represent % of variance explained.
-    S_var = S**2 / jnp.sum(S**2)
-    eval_dir = (~(jnp.cumsum(S_var) > kappa)).at[0].set(True) # make use that at least the first principal component is always actively used
-    k_dir = jnp.sum(eval_dir) # number of principal components used
+    S_var = evals / (jnp.sum(evals) + 1e-12)
+    eval_dir = (~(jnp.cumsum(S_var) > kappa)).at[0].set(True)
+    k_dir = jnp.sum(eval_dir)
 
     return pca_directions, eval_dir, k_dir
 
 
 
 
-@eqx.filter_jit
 def get_rand_SVD_directions(
     ref_model,
     f,
@@ -130,7 +133,6 @@ def append_orthogonal_random_directions(U_k, k_rand: int, key: PRNGKeyArray):
 
 
 
-@eqx.filter_jit
 def get_rand_SVD_directions_per_x(ref_model, f, X, k, key, oversampling_p=0, power_iteration_q=0, kappa=0.95):
     """
     Randomized SVD to get top k approximate singular directions of the Hessian of f for each point in X.
@@ -224,7 +226,6 @@ class StreamingHessianSketch(eqx.Module):
 
 
 
-    @eqx.filter_jit
     def update_batch(self, X_batch, batch_key):
         
         # exploration part
@@ -251,7 +252,6 @@ class StreamingHessianSketch(eqx.Module):
         return sketch_new, local_dirs, Svals
     
     
-    @eqx.filter_jit
     def local_directions_batch(self, X_batch, batch_key):
        
         # project H onto current basis for each sample

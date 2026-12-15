@@ -1,5 +1,6 @@
 from __future__ import annotations
 import jax
+import jax.numpy as jnp
 from jax import vmap
 from jax import random as jrandom
 import equinox as eqx
@@ -41,77 +42,82 @@ def first_order_loss_fn(model, batch: DifferentialData):
     grad_loss = mse(dydx_pred, batch.dy)
 
     return grad_loss
-    
 
 
-
-@eqx.filter_jit
-def second_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key: PRNGKeyArray, ref_model: ReferenceModel, streaming_dirs: Array | None, streaming_svals: Array | None, variant: str, k: int, p: int, q: int, k_rand: int = 0):
+def value_and_first_order_loss_fn(model, batch: DifferentialData):
     """
-    2nd order loss function with different ways to get directions to compare HVPs into.
+    Compute 0th- and 1st-order losses in a single forward+reverse pass of the surrogate.
     """
+    y_pred, dydx_pred = vmap(eqx.filter_value_and_grad(MakeScalar(model)))(batch.x)
+    assert dydx_pred.shape == batch.dy.shape
+    return mse(y_pred, batch.y), mse(dydx_pred, batch.dy)
 
-    if not variant in ["random", "pcady", "batchSVD", "3rdBatchSVD", "perXSVD", "streaming", "fullHessian"]:
+
+def compute_second_order_targets(
+    batch: DifferentialData,
+    key: PRNGKeyArray,
+    ref_model: ReferenceModel,
+    streaming_dirs: Array | None,
+    variant: str,
+    k: int,
+    p: int,
+    q: int,
+    k_rand: int = 0,
+    target_key: PRNGKeyArray | None = None,
+):
+    """
+    Select 2nd-order supervision directions and compute reference target HVPs.
+    Independent of surrogate parameters, so it can be hoisted outside value_and_grad.
+    """
+    if variant not in ["random", "pcady", "batchSVD", "3rdBatchSVD", "perXSVD", "streaming", "fullHessian"]:
         raise ValueError("variant must be either random, pcady, batchSVD, 3rdBatchSVD, perXSVD, streaming or fullHessian")
 
     iteration_data = {}
-
-    x = batch.x # (b, d)
-    
-    k = min(k, ref_model.n_dims)  # ensure k does not exceed the number of dimensions
-
+    x = batch.x  # (b, d)
+    k = min(k, ref_model.n_dims)
     ref_fn = ref_model.reference_fn()
+    hvp_target_key = key if target_key is None else target_key
 
-
-    mode = "none" # "none", "batch_averaged", "per_input"
-    directions = None 
+    mode = "none"
+    directions = None
     dirs_per_x = None
-
-
-    #### ---- get directions to compare HVPs into ---- ####
 
     if variant == "fullHessian":
         mode = "none"
-
     elif variant == "pcady":
         mode = "batch_averaged"
-        directions, eval_dir, k_dir = PCA_of_dydx_directions(dydx=batch.dy)
-        directions = directions[:k, :] # take top k
+        directions, _, _ = PCA_of_dydx_directions(dydx=batch.dy)
+        directions = directions[:k, :]
         iteration_data["directions"] = directions
-
-
     elif variant == "random":
         mode = "batch_averaged"
         key, subkey = jrandom.split(key)
         directions = generate_random_vectors((k, ref_model.n_dims), key=subkey, normalize=True)
         iteration_data["directions"] = directions
-
-    elif variant in ("batchSVD", "3rdBatchSVD"): 
+    elif variant in ("batchSVD", "3rdBatchSVD"):
         mode = "batch_averaged"
-        directions, eval_dir, k_dir, Svals = get_rand_SVD_directions(
-                                        ref_model=ref_model,
-                                        f=ref_fn,
-                                        x=x,
-                                        k=k,
-                                        key=key,
-                                        oversampling_p=p,
-                                        power_iteration_q=q
-                                        )
+        directions, _, _, _ = get_rand_SVD_directions(
+            ref_model=ref_model,
+            f=ref_fn,
+            x=x,
+            k=k,
+            key=key,
+            oversampling_p=p,
+            power_iteration_q=q,
+        )
         iteration_data["directions"] = directions
-        
     elif variant == "perXSVD":
         mode = "per_input"
-        dirs_per_x, eval_dir_batch, k_dir_batch, Svals = get_rand_SVD_directions_per_x(
-                                        ref_model=ref_model,
-                                        f=ref_fn,
-                                        X=x,
-                                        k=k, 
-                                        key=key,
-                                        oversampling_p=p,
-                                        power_iteration_q=q
-                                        )
+        dirs_per_x, _, _, _ = get_rand_SVD_directions_per_x(
+            ref_model=ref_model,
+            f=ref_fn,
+            X=x,
+            k=k,
+            key=key,
+            oversampling_p=p,
+            power_iteration_q=q,
+        )
         iteration_data["directions"] = dirs_per_x
-    
     elif variant == "streaming":
         mode = "batch_averaged"
         directions = streaming_dirs
@@ -121,84 +127,82 @@ def second_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key: PRNGKe
         key, rand_dir_key = jrandom.split(key)
         directions = append_orthogonal_random_directions(directions, k_rand=k_rand, key=rand_dir_key)
         iteration_data["directions"] = directions
-        
 
-
-    #### ---- get 2nd order targets and predictions via HVPs ---- ####
-        
     if mode == "per_input":
-        
-        # targets
         target_hvps = hvp_batch_per_input(
             f=ref_fn,
-            inputs=x, 
+            inputs=x,
             directions=dirs_per_x,
-            batch_key=key
+            batch_key=hvp_target_key,
         )
-        #jax.debug.print("targets.shape {shape}", shape=target_hvps.shape)
+        return mode, dirs_per_x, target_hvps, iteration_data
+    elif mode == "batch_averaged":
+        target_hvps = hvp_batch(
+            f=ref_fn,
+            inputs=x,
+            directions=directions,
+            batch_key=hvp_target_key,
+        )
+        return mode, directions, target_hvps, iteration_data
+    else:
+        directions = jnp.eye(ref_model.n_dims)
+        target_hvps = hvp_batch(
+            f=ref_fn,
+            inputs=x,
+            directions=directions,
+            batch_key=hvp_target_key,
+        )
+        return mode, directions, target_hvps, iteration_data
 
-        # predictions
+
+def second_order_loss_fn(
+    model: eqx.nn.MLP,
+    batch: DifferentialData,
+    key: PRNGKeyArray,
+    ref_model: ReferenceModel,
+    streaming_dirs: Array | None,
+    streaming_svals: Array | None,
+    variant: str,
+    k: int,
+    p: int,
+    q: int,
+    k_rand: int = 0,
+    precomputed: tuple | None = None,
+):
+    """
+    2nd order loss function with different ways to get directions to compare HVPs into.
+    """
+    if precomputed is None:
+        mode, directions, target_hvps, iteration_data = compute_second_order_targets(
+            batch=batch,
+            key=key,
+            ref_model=ref_model,
+            streaming_dirs=streaming_dirs,
+            variant=variant,
+            k=k,
+            p=p,
+            q=q,
+            k_rand=k_rand,
+        )
+    else:
+        mode, directions, target_hvps, iteration_data = precomputed
+
+    x = batch.x
+    if mode == "per_input":
         pred_hvps = hvp_batch_per_input(
             f=MakeScalar(model),
-            inputs=x, 
-            directions=dirs_per_x
-        )
-        #jax.debug.print("preds.shape {shape}", shape=pred_hvps.shape)
-        iteration_data["directions"] = dirs_per_x
-
-    
-    if mode == "batch_averaged":
-
-        # targets
-        target_hvps = hvp_batch(
-            f=ref_fn,
-            inputs=x, 
+            inputs=x,
             directions=directions,
-            batch_key=key
         )
-    
-        # predictions
+    else:
         pred_hvps = hvp_batch(
             f=MakeScalar(model),
-            inputs=x, 
-            directions=directions
-        )
-
-
-    else: # none (full Hessian)
-        ## true Hessians via jax.hessian for comparison
-        #target_hvps = vmap(jax.hessian(ref_fn))(x)
-        #pred_hvps = vmap(jax.hessian(MakeScalar(model)))(x)
-
-        import jax.numpy as jnp
-        directions = jnp.eye(ref_model.n_dims)  # identity directions for full Hessian
-        # targets
-        target_hvps = hvp_batch(
-            f=ref_fn,
-            inputs=x, 
+            inputs=x,
             directions=directions,
-            batch_key=key
         )
-        # predictions
-        pred_hvps = hvp_batch(
-            f=MakeScalar(model),
-            inputs=x, 
-            directions=directions
-        )
-        
 
-    #### ---- compute 2nd order loss ---- ####
-
-    assert(target_hvps.shape == pred_hvps.shape)
-    
-    hess_loss = mse(pred_hvps, target_hvps) 
-    #hess_loss = cosine_loss(pred_hvps, target_hvps)
-    ## WSE
-    #if not variant == "random":
-    #    hess_loss = wse(pred_hvps, target_hvps, Svals)
-    #else:
-    #    hess_loss = mse(pred_hvps, target_hvps)
-
+    assert target_hvps.shape == pred_hvps.shape
+    hess_loss = mse(pred_hvps, target_hvps)
     return hess_loss, iteration_data
 
 
@@ -206,7 +210,6 @@ def second_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key: PRNGKe
 
 
 
-@eqx.filter_jit
 def third_order_loss_fn(model: eqx.nn.MLP, batch: DifferentialData, key, ref_model, U_H, k) -> Float:
     """
     3rd order loss function comparing 3rd oder differential Tensor-vector products (T3VPs)
