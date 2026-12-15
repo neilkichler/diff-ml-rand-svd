@@ -13,7 +13,7 @@ Clone the repo and execute the following inside the root folder.
 python -m pip install -e .
 ```
 
-> Requires Python 3.9+, [JAX](https://github.com/google/jax) 0.4.16+ and [Equinox](https://github.com/patrick-kidger/equinox) 0.10.5+.
+> Requires Python 3.12+, [JAX](https://github.com/google/jax) 0.12.1+ and [Equinox](https://github.com/patrick-kidger/equinox) 0.13.8+.
 
 
 

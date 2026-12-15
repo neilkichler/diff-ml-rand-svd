@@ -3,7 +3,7 @@ name = "diff-ml"
 dynamic = ["version"]
 description = "Differential Machine Learning for Jax"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 keywords = [
     "jax",
     "differential-machine-learning",
@@ -21,29 +21,32 @@ classifiers = [
   "Intended Audience :: Information Technology",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering",
 ]
 dependencies = [
-    "jax>=0.4.16",
-    "jaxlib>=0.4.16",
-    "equinox>=0.10.5",
-    "jaxtyping>=0.2.20",
-    "optax>=0.1.7",
-    "tqdm>=4.66.4",
-    "matplotlib>=3.7.1",
-    "typing-extensions",
+    "jax>=0.12.1",
+    "jaxlib>=0.12.1",
+    "equinox>=0.13.8",
+    "jaxtyping>=0.3.11",
+    "optax>=0.2.9",
+    "tqdm>=4.70.1",
+    "matplotlib>=3.11.2",
+    "typing-extensions>=4.16.0",
 ]
 
 [project.optional-dependencies]
 cuda12 = [
-    "jax[cuda12]>=0.4.16",
+    "jax[cuda12]>=0.12.1",
+]
+cuda13 = [
+    "jax[cuda13]>=0.12.1",
 ]
 mnist = [
-    "tensorflow-datasets",
-    "tensorflow",
+    "tensorflow-datasets>=4.9.10",
+    "tensorflow>=2.22.0",
 ]
 
 [project.urls]
@@ -72,7 +75,7 @@ installer = "uv"
 addopts = "--jaxtyping-packages=diff_ml,equinox,beartype.beartype(conf=beartype.BeartypeConf(strategy=beartype.BeartypeStrategy.On))"
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]
