@@ -32,20 +32,25 @@ class UncertaintyWeighter(eqx.Module):
     s2: jnp.ndarray = eqx.field(default_factory=lambda: jnp.array(0.003))
     s3: jnp.ndarray = eqx.field(default_factory=lambda: jnp.array(0.003))
 
-    def combine(self, losses: jnp.ndarray, active_mask: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    def combine(
+        self,
+        losses: jnp.ndarray,
+        base_weights: jnp.ndarray,
+        active_mask: jnp.ndarray,
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
         """
-        combine losses weighted by learned uncertainties
+        combine losses weighted by base task priorities and learned uncertainties
         """
         s = jnp.stack([self.s0, self.s1, self.s2, self.s3])  # (4,)
         w = 0.5 * jnp.exp(-s)                                # (4,)
-        
-        w_active = w * active_mask
+        eff_base = base_weights * active_mask
 
-        # total loss over active tasks: sum( w*L + 0.5*s )
-        # where the second term prevents s -> -inf
-        total = jnp.sum(w_active * losses) + 0.5 * jnp.sum(s * active_mask)  
+        # total loss over active tasks: sum( eff_base * (w * L + 0.5 * softplus(s)) )
+        # Liebel & Korner (2018) regularizer log(1 + exp(s)) stays non-negative,
+        # prevents s -> +inf, and mitigates unbounded drift in low-noise regimes.
+        total = jnp.sum(eff_base * (w * losses + 0.5 * jax.nn.softplus(s)))
 
-        return total, w_active
+        return total, w * eff_base
     
 
 class WeightedSurrogate(eqx.Module):
@@ -108,11 +113,13 @@ def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, ba
 
     #### ---- combine losses ---- ####
 
-    # base-weights (default setting, alpha=1, beta=2k/d^2, gamma=6(k^2)/d^3)
+    # base-weights accounting for constrained scalar entries per order
+    d = ref_model.n_dims
+    k_eff = min(k, d)
     w_L0 = 1.0
-    w_L1 = ref_model.n_dims
-    w_L2 = 2*k if not variant == "fullHessian" else ref_model.n_dims
-    w_L3 = 6*(k**2)
+    w_L1 = float(d)
+    w_L2 = float(2 * k_eff * d - k_eff**2) if variant != "fullHessian" else float(d * (d + 1) / 2)
+    w_L3 = float(6 * (k_eff**2))
     c = w_L0
     if variant not in ["value"]:
         c = w_L0 + w_L1
@@ -161,12 +168,9 @@ def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, ba
 
     # use base-weights and modulate with learnable uncertainties
     base_weights = jnp.array([w_L0, w_L1, w_L2, w_L3])
-    #base_weights = jnp.array([1/4, 1/4, 1/4, 1/4])
-    loss_vec = loss_vec * base_weights
 
-    total, learned_weights = weighted_model.uw.combine(loss_vec, active_mask)
+    total, total_weights = weighted_model.uw.combine(loss_vec, base_weights, active_mask)
 
-    total_weights = learned_weights * base_weights
     weights_normalized = total_weights / (jnp.sum(total_weights) + 1e-12)
 
     iter_data["eff_w_norm"] = weights_normalized
