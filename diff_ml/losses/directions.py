@@ -108,7 +108,80 @@ def get_rand_SVD_directions(
     return dirs, eval_dir, k_dir, S_var
 
 
-def append_orthogonal_random_directions(U_k, k_rand: int, key: PRNGKeyArray):
+def mgs_rows(X, eps: float = 1e-12):
+    """Two-pass Modified Gram-Schmidt orthonormalization of rows of X (m, d) in pure XLA."""
+    m = X.shape[0]
+    rows = []
+    for i in range(m):
+        v = X[i]
+        for _ in range(2):
+            for u in rows:
+                v = v - jnp.dot(v, u) * u
+        v = v / (jnp.linalg.norm(v) + eps)
+        rows.append(v)
+    return jnp.stack(rows, axis=0)
+
+
+def sym_jacobi_eigh_small(A):
+    """Pure-XLA exact symmetric eigensolver for small s x s matrices, returning descending (evals, evecs)."""
+    s = A.shape[0]
+    if s == 1:
+        return jnp.array([A[0, 0]]), jnp.ones((1, 1), dtype=A.dtype)
+    n_sweeps = 1 if s == 2 else 3
+    D = A
+    V = jnp.eye(s, dtype=A.dtype)
+    for _ in range(n_sweeps):
+        for p in range(s):
+            for q in range(p + 1, s):
+                app = D[p, p]
+                aqq = D[q, q]
+                apq = D[p, q]
+                tau = (aqq - app) / (2.0 * apq + jnp.where(apq >= 0, 1e-30, -1e-30))
+                t = jnp.where(
+                    tau >= 0,
+                    1.0 / (tau + jnp.sqrt(1.0 + tau * tau)),
+                    -1.0 / (-tau + jnp.sqrt(1.0 + tau * tau)),
+                )
+                t = jnp.where(jnp.abs(apq) < 1e-15, 0.0, t)
+                c = 1.0 / jnp.sqrt(1.0 + t * t)
+                sn = t * c
+                dp = D[:, p]
+                dq = D[:, q]
+                D = D.at[:, p].set(c * dp - sn * dq).at[:, q].set(sn * dp + c * dq)
+                rp = D[p, :]
+                rq = D[q, :]
+                D = D.at[p, :].set(c * rp - sn * rq).at[q, :].set(sn * rp + c * rq)
+                vp = V[:, p]
+                vq = V[:, q]
+                V = V.at[:, p].set(c * vp - sn * vq).at[:, q].set(sn * vp + c * vq)
+    evals = jnp.diag(D)
+    order = jnp.argsort(-evals)
+    return evals[order], V[:, order]
+
+
+def fast_top_k_eigh(C, V_init, k: int, n_power: int = 1):
+    """
+    Warm-started subspace iteration with Rayleigh-Ritz Jacobi eigensolver on C (d, d),
+    avoiding cuSOLVER launch overhead for small k and small seed dimension s <= 8.
+    """
+    s = V_init.shape[0]
+    if s > 8 or k > 8:
+        _, evecs = jnp.linalg.eigh(C)
+        return evecs[:, ::-1][:, :k].T
+
+    Q = V_init
+    for _ in range(n_power):
+        W = jnp.matmul(Q, C, precision=jax.lax.Precision.HIGHEST)
+        Q = mgs_rows(W)
+    QC = jnp.matmul(Q, C, precision=jax.lax.Precision.HIGHEST)
+    M = jnp.matmul(QC, Q.T, precision=jax.lax.Precision.HIGHEST)
+    M = 0.5 * (M + M.T)
+    _, eigvecs = sym_jacobi_eigh_small(M)
+    U_all = jnp.matmul(eigvecs.T, Q, precision=jax.lax.Precision.HIGHEST)
+    return U_all[:k, :]
+
+
+def append_orthogonal_random_directions(U_k, k_rand: int, key: PRNGKeyArray, eps: float = 1e-12):
     """
     Augment orthonormal sketched directions U_k (k, d) with min(k_rand, d - k)
     fresh random unit directions orthonormalized in the orthogonal complement
@@ -121,12 +194,116 @@ def append_orthogonal_random_directions(U_k, k_rand: int, key: PRNGKeyArray):
 
     R = jax.random.normal(key, shape=(n_rand, d))
     # Two-pass projection onto span(U_k)^perp for FP32 orthogonality on GPU
-    proj1 = jnp.matmul(R, U_k.T, precision=jax.lax.Precision.HIGHEST)
-    R_perp = R - jnp.matmul(proj1, U_k, precision=jax.lax.Precision.HIGHEST)
-    proj2 = jnp.matmul(R_perp, U_k.T, precision=jax.lax.Precision.HIGHEST)
-    R_perp = R_perp - jnp.matmul(proj2, U_k, precision=jax.lax.Precision.HIGHEST)
-    Q_perp, _ = jnp.linalg.qr(R_perp.T, mode="reduced")  # (d, n_rand)
+    for _ in range(2):
+        proj = jnp.matmul(R, U_k.T, precision=jax.lax.Precision.HIGHEST)
+        R = R - jnp.matmul(proj, U_k, precision=jax.lax.Precision.HIGHEST)
+
+    if n_rand <= 4:
+        Q_perp = mgs_rows(R, eps=eps)
+        return jnp.concatenate([U_k, Q_perp], axis=0)
+    Q_perp, _ = jnp.linalg.qr(R.T, mode="reduced")  # (d, n_rand)
     return jnp.concatenate([U_k, Q_perp.T], axis=0)      # (k + n_rand, d)
+
+
+def append_orthogonal_random_directions_per_sample(
+    U_k,
+    batch_size: int,
+    k_rand: int,
+    key: PRNGKeyArray,
+    eps: float = 1e-12,
+):
+    """
+    Construct per-sample supervision bases [U_k; Q_{perp,i}] of shape (b, k + n_rand, d),
+    drawing n_rand = min(k_rand, d - k) independent Haar-random orthonormal vectors in
+    span(U_k)^perp for each batch element i.
+    """
+    k, d = U_k.shape
+    n_rand = min(max(k_rand, 0), d - k)
+    U_b = jnp.broadcast_to(U_k[None, :, :], (batch_size, k, d))
+    if n_rand <= 0:
+        return U_b
+
+    R = jax.random.normal(key, shape=(batch_size, n_rand, d))
+    for _ in range(2):
+        proj = jnp.matmul(R, U_k.T, precision=jax.lax.Precision.HIGHEST)
+        R = R - jnp.matmul(proj, U_k, precision=jax.lax.Precision.HIGHEST)
+
+    if n_rand == 1:
+        Q_perp = R / (jnp.linalg.norm(R, axis=-1, keepdims=True) + eps)
+    elif n_rand <= 4:
+        Q_perp = jax.vmap(lambda r: mgs_rows(r, eps=eps))(R)
+    else:
+        Q_perp = jnp.swapaxes(jax.vmap(lambda r: jnp.linalg.qr(r.T, mode="reduced")[0])(R), 1, 2)
+    return jnp.concatenate([U_b, Q_perp], axis=1)
+
+
+class OnlineSubspaceState(eqx.Module):
+    """EMA curvature operator state for zero-extra-HVP lagged online subspace tracking."""
+    U: jax.Array      # (k, d) orthonormal top-k directions
+    C_ema: jax.Array  # (d, d) EMA of C_H = E[H^2] or C_g = Cov(grad f)
+    step: jax.Array   # scalar int32 step counter
+
+
+def init_online_subspace(d: int, k: int, key: PRNGKeyArray) -> OnlineSubspaceState:
+    """Initialize an OnlineSubspaceState with random orthonormal top-k directions."""
+    k_eff = min(k, d)
+    R = jax.random.normal(key, shape=(k_eff, d))
+    if k_eff <= 8:
+        U0 = mgs_rows(R)
+    else:
+        Q, _ = jnp.linalg.qr(R.T, mode="reduced")
+        U0 = Q.T
+    return OnlineSubspaceState(
+        U=U0,
+        C_ema=jnp.zeros((d, d), dtype=R.dtype),
+        step=jnp.array(0, dtype=jnp.int32),
+    )
+
+
+def update_online_hessian_subspace(
+    state: OnlineSubspaceState,
+    target_hvps,
+    dirs_seed,
+    k: int,
+    n_rand: int,
+    ema_beta: float = 0.1,
+) -> OnlineSubspaceState:
+    """
+    Update EMA estimate of C_H = E[H^2] using stratified weighted target HVPs
+    Z_i = H(x_i) U_{sup,i}^T with single-GEMM unbiased estimator C_hat = S^T S / b,
+    then extract top-k eigenvectors via warm-started Rayleigh-Ritz iteration.
+    """
+    b, _, d = target_hvps.shape
+    if n_rand > 0 and k < d:
+        w_sqrt = jnp.concatenate([jnp.ones(k), jnp.full(n_rand, jnp.sqrt((d - k) / n_rand))])
+        S = (target_hvps * w_sqrt[None, :, None]).reshape(-1, d)
+    else:
+        S = target_hvps.reshape(-1, d)
+    C_batch = jnp.matmul(S.T, S, precision=jax.lax.Precision.HIGHEST) / b
+    alpha = jnp.where(state.step == 0, 1.0, ema_beta)
+    C_new = (1.0 - alpha) * state.C_ema + alpha * C_batch
+    U_new = fast_top_k_eigh(C_new, dirs_seed, k=k, n_power=1)
+    return OnlineSubspaceState(U=U_new, C_ema=C_new, step=state.step + 1)
+
+
+def update_online_pca_subspace(
+    state: OnlineSubspaceState,
+    dy,
+    dirs_seed,
+    k: int,
+    ema_beta: float = 0.1,
+) -> OnlineSubspaceState:
+    """
+    Update EMA estimate of centered gradient covariance C_g = Cov(grad f),
+    then extract top-k eigenvectors via warm-started Rayleigh-Ritz iteration.
+    """
+    b = dy.shape[0]
+    g_centered = dy - jnp.mean(dy, axis=0, keepdims=True)
+    C_batch = jnp.matmul(g_centered.T, g_centered, precision=jax.lax.Precision.HIGHEST) / b
+    alpha = jnp.where(state.step == 0, 1.0, ema_beta)
+    C_new = (1.0 - alpha) * state.C_ema + alpha * C_batch
+    U_new = fast_top_k_eigh(C_new, dirs_seed, k=k, n_power=1)
+    return OnlineSubspaceState(U=U_new, C_ema=C_new, step=state.step + 1)
 
 
 
