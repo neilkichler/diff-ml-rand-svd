@@ -6,7 +6,7 @@ import equinox as eqx
 from jaxtyping import PRNGKeyArray
 
 from diff_ml.utils import generate_random_vectors, safe_normalize_vectors
-from diff_ml.ad import hvp_batch, t3vp_batch, t3vp
+from diff_ml.ad import hvp_batch, hvp_batch_per_input, t3vp_batch, t3vp
 from diff_ml.reference_models.reference_model_class import ReferenceModel
 
 from dataclasses import replace 
@@ -39,99 +39,69 @@ def PCA_of_dydx_directions(dydx, kappa=0.95, normalize=True):
 
 
 
-def hvp_power_iterated_sketch(f, x, sketch_directions, q, key):
-    Y = hvp_batch(f=f, 
-                  inputs=x, 
-                  directions=sketch_directions, 
-                  batch_key=key
-        )# (batch_size, k, dim)
-    Y = jnp.mean(Y, axis=0)  # (k, dim)
-
-    for _ in range(q):    
-        # --- Re-orthogonalize directions ---
-        Y, _ = jnp.linalg.qr(Y.T)  # Y.T: (dim, k)
-        Y = Y.T  # shape back to (k, dim)
-
-        key, subkey = jax.random.split(key)
-
-        Y = hvp_batch(f=f, inputs=x, directions=Y, batch_key=subkey) # (batch_size, k, dim)
-        Y = jnp.mean(Y, axis=0)  # (k, dim)
-
-        # in the non-symmetric case the matrix is applied twice per step: A^T A
-        #Y = hvp_batch(f=f, inputs=x, directions=Y) # (batch_size, k, dim)
-        #Y = jnp.mean(Y, axis=0)  # (k, dim)
-    return Y, key
-
-
-
 @eqx.filter_jit
-def get_rand_SVD_directions(ref_model, f, x, k, key, oversampling_p=0, power_iteration_q=0, kappa=0.95):
+def get_rand_SVD_directions(
+    ref_model,
+    f,
+    x,
+    k,
+    key,
+    oversampling_p=0,
+    power_iteration_q=0,
+    kappa=0.95,
+    mc_key=None,
+):
     """
-    Randomized SVD to get top k approximate singular directions of the Hessian of f averaged over points x.
+    One-pass randomized sketch of the squared-Hessian (active-subspace) operator
+    C_H = (1/m) sum_b H_f(x_b)^2 >= 0 using independent per-sample Gaussian probes.
+
+    Using independent probes Omega_b in R^{d x s} per batch element yields m * s
+    probes across the batch in a single HVP pass (s HVPs/sample instead of 2*s),
+    avoids signed curvature cancellation in (1/m) sum_b H_f(x_b), and recovers
+    the top-k Frobenius-optimal shared curvature directions.
     """
+    b, d = x.shape
+    s = min(max(k + oversampling_p, 1), d)
+    k_probe, k_mc_default = jax.random.split(key)
+    hvp_key = k_mc_default if mc_key is None else mc_key
 
-    s = k + oversampling_p  # total number of sketch directions
-    key, subkey = jax.random.split(key)
-    sketch_directions = generate_random_vectors(shape=(s, ref_model.n_dims), key=subkey, normalize=True)
-   
-    key, subkey = jax.random.split(key)
-    
-    ## without power-iteration
-    ## build sketch Y = H @ sketch_directions
-    #Y = hvp_batch(
-    #    f=f,
-    #    inputs=x, 
-    #    directions=sketch_directions,
-    #    batch_key=subkey
-    #) # (b, s, d)
-    #Y = jnp.mean(Y, axis=0)  # (s, d)
-    
-    # sketch with power-iteration
-    Y, key = hvp_power_iterated_sketch(
+    # Independent Gaussian probes per sample: (b, s, d)
+    probes = jax.random.normal(k_probe, shape=(b, s, d))
+    Z = hvp_batch_per_input(
         f=f,
-        x=x,
-        sketch_directions=sketch_directions,
-        q=power_iteration_q,
-        key=subkey
-    )  # (s, d)
+        inputs=x,
+        directions=probes,
+        batch_key=hvp_key,
+    )  # (b, s, d)
 
-    Y = Y.T # (d, s)    
-    
-    # orthonormalize Y
-    Q, _ = jnp.linalg.qr(Y) # (d, s) 
+    # Optional power iteration with per-probe normalization for numerical stability
+    for _ in range(power_iteration_q):
+        Z = safe_normalize_vectors(Z, axis=-1)
+        Z = hvp_batch_per_input(
+            f=f,
+            inputs=x,
+            directions=Z,
+            batch_key=hvp_key,
+        )
 
-    # project via HVPs
-    # each row of B is H @ q_i
-    key, subkey = jax.random.split(key)
-    B_rows = hvp_batch(
-        f=f,
-        inputs=x, 
-        directions=Q.T,
-        batch_key=subkey
-    ) # (b, s, d)
-    #jax.debug.print("B_rows.shape {shape}", shape=B_rows.shape)
-    B_rows = jnp.mean(B_rows, axis=0)  # (s, d)
-    # TODO set B directily B = B_rows?
-    B = jnp.stack(B_rows, axis=0) # (s, d)
-    #jax.debug.print("B.shape {shape}", shape=B.shape)
-    
-    # SVD on B
-    U_tilde, S, _ = jnp.linalg.svd(B, full_matrices=False) # (s, s)
-    #jax.debug.print("U_tilde.shape {shape}", shape=U_tilde.shape)  
+    Z_flat = Z.reshape(-1, d)  # (b * s, d)
+    n_probes = Z_flat.shape[0]
 
-    # lift back
-    U = Q @ U_tilde  # (d, s)
-    U = U.T # (s, d)
-    #jax.debug.print("U.shape {shape}", shape=U.shape)
+    if d <= n_probes:
+        C_hat = jnp.matmul(Z_flat.T, Z_flat, precision=jax.lax.Precision.HIGHEST) / n_probes  # (d, d) symmetric PSD
+        evals, evecs = jnp.linalg.eigh(C_hat)   # ascending
+        evals = jnp.maximum(evals[::-1], 0.0)
+        U = evecs[:, ::-1].T                    # (d, d), orthonormal rows
+    else:
+        _, svals, VT = jnp.linalg.svd(Z_flat, full_matrices=False)
+        evals = (svals**2) / n_probes
+        U = VT                                  # (n_probes, d), orthonormal rows
 
-    S_var = S**2 / jnp.sum(S**2)
-    eval_dir = (~(jnp.cumsum(S_var) > kappa)).at[0].set(True) 
-    k_dir = jnp.sum(eval_dir) 
-    
-    dirs = safe_normalize_vectors(U, axis=-1) # (s, d) take rows as directions
-    
-    dirs = dirs[:k, :]  # truncate to top k (k, d)
+    S_var = evals / (jnp.sum(evals) + 1e-12)
+    eval_dir = (~(jnp.cumsum(S_var) > kappa)).at[0].set(True)
+    k_dir = jnp.sum(eval_dir)
 
+    dirs = U[:k, :]  # (k, d), already orthonormal
     return dirs, eval_dir, k_dir, S_var
 
 
