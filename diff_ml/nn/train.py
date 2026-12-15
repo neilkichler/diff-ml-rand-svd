@@ -198,8 +198,11 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
     @eqx.filter_jit
     def train_step(weighted_model: WeightedSurrogate, sketch: StreamingHessianSketch | None, opt_state: PyTree, batch_key: PRNGKeyArray) -> Tuple[WeightedSurrogate, PyTree, jnp.ndarray, dict, StreamingHessianSketch | None]:
         
+        # Split into disjoint PRNG streams for sampling, sketching, target HVPs, and 3rd-order
+        k_sample, k_sketch, k_target, k_3rd = jrandom.split(batch_key, 4)
+
         # get new batch of data from reference model
-        batch = ref_model.sample(batch_key, batch_size, order=1)
+        batch = ref_model.sample(k_sample, batch_size, order=1)
 
         sketch_dirs = None
         sketch_svals = None
@@ -208,7 +211,7 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
             if sketch is None:
                 raise ValueError("sketch must be provided for \'streaming\' variant")
 
-            sketch, sketch_dirs, sketch_svals = sketch.update_batch(batch.x, batch_key)
+            sketch, sketch_dirs, sketch_svals = sketch.update_batch(batch.x, k_sketch)
 
         # Hoist reference direction selection & target HVPs outside value_and_grad
         precomputed_2nd = None
@@ -216,7 +219,7 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
         if variant not in ["value", "1st"]:
             precomputed_2nd = compute_second_order_targets(
                 batch=batch,
-                key=batch_key,
+                key=k_sketch,
                 ref_model=ref_model,
                 streaming_dirs=sketch_dirs,
                 variant=variant,
@@ -224,6 +227,7 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
                 p=p,
                 q=q,
                 k_rand=k_rand,
+                target_key=k_target,
             )
             if variant != "fullHessian" and do_approx_metrics:
                 u_H = precomputed_2nd[3]["directions"]
@@ -232,14 +236,14 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
                         fn=ref_model.reference_fn(),
                         x=batch.x,
                         U_dirs=u_H,
-                        batch_key=batch_key,
+                        batch_key=k_target,
                     )
                 elif variant == "perXSVD":
                     approx_metrics_ref = approx_metrics_per_x(
                         fn=ref_model.reference_fn(),
                         x=batch.x,
                         dirs_per_x=u_H,
-                        batch_key=batch_key,
+                        batch_key=k_target,
                     )
 
         # total loss and gradients (differentiates strictly through surrogate & UncertaintyWeighter)
@@ -248,7 +252,7 @@ def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: 
         )(
             weighted_model,
             batch,
-            batch_key,
+            k_3rd,
             ref_model,
             sketch_dirs,
             sketch_svals,

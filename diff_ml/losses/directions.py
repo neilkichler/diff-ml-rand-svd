@@ -143,13 +143,11 @@ def get_rand_SVD_directions_per_x(ref_model, f, X, k, key, oversampling_p=0, pow
     s = k + oversampling_p  # total number of sketch directions
 
     def single_sample_rand_svd(x, subkey):
+        k_probe, k_mc = jax.random.split(subkey)
+        sketch_directions = generate_random_vectors(shape=(s, ref_model.n_dims), key=k_probe, normalize=True)  # (s, d)
 
-        sketch_directions = generate_random_vectors(shape=(s, ref_model.n_dims), key=subkey, normalize=True)  # (s, d) 
-   
-        # build sketch Y = H @ sketch_directions
-        # for a single x hvp_batch returns (1, s, d)
-        key, subkey = jax.random.split(subkey)
-        Y = hvp_batch(f, x[None, :], sketch_directions, batch_key=subkey)  # (1, s, d)
+        # Hold k_mc fixed across sketching passes so Y and B act on the same MC realization
+        Y = hvp_batch(f, x[None, :], sketch_directions, batch_key=k_mc)  # (1, s, d)
         Y = Y[0]  # (s, d)
         Y = Y.T   # (d, s)
 
@@ -157,14 +155,13 @@ def get_rand_SVD_directions_per_x(ref_model, f, X, k, key, oversampling_p=0, pow
         Q, _ = jnp.linalg.qr(Y)  # (d, s)
 
         # project
-        key, subkey = jax.random.split(key)
         B_rows = hvp_batch(
-            f=f, 
+            f=f,
             inputs=x[None, :],
-            directions= Q.T,
-            batch_key=subkey
+            directions=Q.T,
+            batch_key=k_mc,
         )[0]  # (s, d)
-        B = jnp.stack(B_rows, axis=0) # (s, d)
+        B = B_rows  # (s, d)
 
         # SVD on B
         U_tilde, S, _ = jnp.linalg.svd(B, full_matrices=False)  # (s,s)

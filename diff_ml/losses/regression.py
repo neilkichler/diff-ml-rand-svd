@@ -76,7 +76,10 @@ def compute_second_order_targets(
     x = batch.x  # (b, d)
     k = min(k, ref_model.n_dims)
     ref_fn = ref_model.reference_fn()
-    hvp_target_key = key if target_key is None else target_key
+    if target_key is None:
+        sketch_key, hvp_target_key = jrandom.split(key)
+    else:
+        sketch_key, hvp_target_key = key, target_key
 
     mode = "none"
     directions = None
@@ -91,29 +94,31 @@ def compute_second_order_targets(
         iteration_data["directions"] = directions
     elif variant == "random":
         mode = "batch_averaged"
-        key, subkey = jrandom.split(key)
+        sketch_key, subkey = jrandom.split(sketch_key)
         directions = generate_random_vectors((k, ref_model.n_dims), key=subkey, normalize=True)
         iteration_data["directions"] = directions
     elif variant in ("batchSVD", "3rdBatchSVD"):
         mode = "batch_averaged"
+        sketch_key, svd_key = jrandom.split(sketch_key)
         directions, _, _, _ = get_rand_SVD_directions(
             ref_model=ref_model,
             f=ref_fn,
             x=x,
             k=k,
-            key=key,
+            key=svd_key,
             oversampling_p=p,
             power_iteration_q=q,
         )
         iteration_data["directions"] = directions
     elif variant == "perXSVD":
         mode = "per_input"
+        sketch_key, svd_key = jrandom.split(sketch_key)
         dirs_per_x, _, _, _ = get_rand_SVD_directions_per_x(
             ref_model=ref_model,
             f=ref_fn,
             X=x,
             k=k,
-            key=key,
+            key=svd_key,
             oversampling_p=p,
             power_iteration_q=q,
         )
@@ -124,7 +129,7 @@ def compute_second_order_targets(
         iteration_data["directions"] = streaming_dirs
 
     if mode == "batch_averaged" and variant in ("batchSVD", "3rdBatchSVD", "pcady", "streaming") and k_rand > 0:
-        key, rand_dir_key = jrandom.split(key)
+        sketch_key, rand_dir_key = jrandom.split(sketch_key)
         directions = append_orthogonal_random_directions(directions, k_rand=k_rand, key=rand_dir_key)
         iteration_data["directions"] = directions
 
