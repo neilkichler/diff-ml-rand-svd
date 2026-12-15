@@ -79,9 +79,9 @@ def approx_metrics_per_x(fn, x, dirs_per_x, batch_key):
         e2 = jnp.linalg.norm(residual, ord=2) / spec
         evr = HU_fro_sq / (fro**2)
         
-        total = jnp.sum(H**2, axis=(1,2))
-        captured = jnp.sum((H @ Q)**2, axis=(1,2))
-        energy_fraction = jnp.mean(captured / (total + 1e-12))
+        total = jnp.sum(H_i**2)
+        captured = jnp.sum(HU**2)
+        energy_fraction = captured / (total + 1e-12)
 
         return eF, e2, evr, energy_fraction
 

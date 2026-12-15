@@ -99,6 +99,8 @@ class Bachelier(ReferenceModel):
     n_dims: int
     basket_dim: int
     weights: Float[Array, "basket_dim"]
+    cov: Float[Array, "basket_dim basket_dim"]
+    chol: Float[Array, "basket_dim basket_dim"]
     n_paths_per_label: int
 
     t_exposure: float = 1.0
@@ -140,6 +142,7 @@ class Bachelier(ReferenceModel):
         vols = vols * self.vol_basket / v
         diag_v = jnp.diag(vols)
         self.cov = jnp.linalg.multi_dot([diag_v, correlated_samples, diag_v])
+        self.chol = jnp.linalg.cholesky(self.cov) * jnp.sqrt(self.t_maturity - self.t_exposure)
         
    
    
@@ -200,14 +203,10 @@ class Bachelier(ReferenceModel):
         Simulate the basket price for a single input x using MC with n_paths paths.
         """
         x = jnp.asarray(x)
-        cov = self.cov
-    
-        t_delta = self.t_maturity - self.t_exposure
-    
-        # simulations using fixed cov
-        chol = jnp.linalg.cholesky(cov) * jnp.sqrt(t_delta)
+
+        # simulations using precomputed Cholesky factor of cov * (t_maturity - t_exposure)
         normal_samples = jrandom.normal(key, shape=(n_paths, self.n_dims))
-        paths = normal_samples @ chol.T
+        paths = normal_samples @ self.chol.T
         
         
         if self.use_antithetic:
@@ -243,13 +242,10 @@ class Bachelier(ReferenceModel):
         Sample n_samples inputs and return the corresponding (analytic or MC) outputs and derivatives up to the specified order.
         """
 
-        cov = self.cov
         spots_0 = jnp.repeat(1.0, self.n_dims)
         t_delta = self.t_maturity - self.t_exposure
-        # simulations using fixed cov and seed for paths
-        chol = jnp.linalg.cholesky(cov) * jnp.sqrt(t_delta)
         # increase vols for simulation of xs so we have more samples in the wings
-        chol_0 = chol * self.vol_mult * jnp.sqrt(self.t_exposure / t_delta)
+        chol_0 = self.chol * self.vol_mult * jnp.sqrt(self.t_exposure / t_delta)
         # fresh batch key for S0, fixed key for paths
         key, subkey = jrandom.split(key)
         normals_x = jrandom.normal(subkey, shape=(n_samples, self.n_dims))

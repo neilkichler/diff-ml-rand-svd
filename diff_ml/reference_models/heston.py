@@ -43,6 +43,16 @@ class Heston(ReferenceModel):
     y_mean: float
     y_std: float
 
+    # Precomputed (S0, v0)-independent characteristic-function arrays
+    _w_grid: Array
+    _C_vec: Array
+    _D_vec: Array
+    _C_wm1: Array
+    _D_wm1: Array
+    _C_m1: Array
+    _D_m1: Array
+    _exp_neg_iw_logK: Array
+
 
     def __init__(
             self,
@@ -72,7 +82,31 @@ class Heston(ReferenceModel):
         ], axis=1)
 
         self.x_mean = x_means
-        self.x_std = x_stds    
+        self.x_std = x_stds
+
+        # Precompute (S0, v0)-independent quadrature grid and Heston C(w), D(w) arrays
+        w = jnp.linspace(0.0, self.w_max, self.num_w)[1:]  # avoid w=0
+        sigma = self.xi
+        a = self.kappa * self.theta
+
+        def _C_D(wi):
+            alpha = -0.5 * wi**2 - 0.5j * wi
+            beta = alpha - 1j * self.rho * sigma * wi
+            gamma = 0.5 * sigma**2
+            h = jnp.sqrt(beta**2 - 4 * alpha * gamma)
+            rp = (beta + h) / (sigma**2)
+            rm = (beta - h) / (sigma**2)
+            g = rm / rp
+            exp_neg_ht = jnp.exp(-h * self.T)
+            C = a * (rm * self.T - (2.0 / sigma**2) * jnp.log((1 - g * exp_neg_ht) / (1 - g)))
+            D = rm * (1 - exp_neg_ht) / (1 - g * exp_neg_ht)
+            return C, D
+
+        self._w_grid = w
+        self._C_vec, self._D_vec = jax.vmap(_C_D)(w)
+        self._C_wm1, self._D_wm1 = jax.vmap(_C_D)(w - 1j)
+        self._C_m1, self._D_m1 = _C_D(-1j)
+        self._exp_neg_iw_logK = jnp.exp(-1j * w * jnp.log(self.K))
 
         sample_ys = self.sample_raw_ys(key=y_sample_key, n_samples=1024)
         self.y_mean = jnp.mean(sample_ys).item()
@@ -98,43 +132,20 @@ class Heston(ReferenceModel):
         - european call option price under Heston model
         """
 
-        sigma = self.xi # volatility of volatility
+        w = self._w_grid
 
-        # integration grid
-        w = jnp.linspace(0.0, self.w_max, self.num_w)[1:]  # avoid w=0
-
-        # Heston characteristic function components
-        a = self.kappa * self.theta
-        def C_D(wi):
-            alpha = -0.5 * wi**2 - 0.5j * wi
-            beta  = alpha - 1j * self.rho * sigma * wi
-            gamma = 0.5 * sigma**2
-
-            h = jnp.sqrt(beta**2 - 4 * alpha * gamma)
-            rp = (beta + h) / (sigma**2)
-            rm = (beta - h) / (sigma**2)
-            g = rm / rp
-
-            exp_neg_ht = jnp.exp(-h * self.T)
-            C = a * (rm * self.T - (2.0 / sigma**2) * jnp.log((1 - g * exp_neg_ht) / (1 - g)))
-            D = rm * (1 - exp_neg_ht) / (1 - g * exp_neg_ht)
-            return C, D
-
-        # vectorize C and D over w
-        C_vec, D_vec = jax.vmap(C_D)(w)
-
-        # characteristic function Psi
+        # characteristic function Psi using precomputed (S0, v0)-independent C, D arrays
         log_term = jnp.log(S0) + self.r * self.T
         def Psi(wi, Ci, Di):
             return jnp.exp(Ci * self.theta + Di * v0 + 1j * wi * log_term)
 
-        Psi_w = Psi(w, C_vec, D_vec)
-        Psi_w_minus_i = Psi(w - 1j, *jax.vmap(C_D)(w - 1j))
-        Psi_minus_i = Psi(-1j, *C_D(-1j))
+        Psi_w = Psi(w, self._C_vec, self._D_vec)
+        Psi_w_minus_i = Psi(w - 1j, self._C_wm1, self._D_wm1)
+        Psi_minus_i = Psi(-1j, self._C_m1, self._D_m1)
 
         # integrands for Pi1 and Pi2
-        integrand1 = jnp.real(jnp.exp(-1j * w * jnp.log(self.K)) * Psi_w_minus_i / (1j * w * Psi_minus_i))
-        integrand2 = jnp.real(jnp.exp(-1j * w * jnp.log(self.K)) * Psi_w         / (1j * w))
+        integrand1 = jnp.real(self._exp_neg_iw_logK * Psi_w_minus_i / (1j * w * Psi_minus_i))
+        integrand2 = jnp.real(self._exp_neg_iw_logK * Psi_w         / (1j * w))
 
         # numerical integration via the trapezoidal rule
         Pi1 = 0.5 + (1.0 / jnp.pi) * jnp.trapezoid(integrand1, w)

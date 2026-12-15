@@ -372,7 +372,7 @@ def train(
                 H_true = test_data.ddy.reshape(b, d, d)
                 H_pred = test_pred_ddys.reshape(b, d, d)
 
-                if variant == "batchSVD" or variant == "random" or variant == "3rdbatchSVD" or variant == "streaming":
+                if variant in ("batchSVD", "random", "pcady", "3rdBatchSVD", "streaming"):
                     # batch-shared directions: U_norm  (k, d)
                     HU_true  = jnp.einsum('bij,kj->bki', H_true, U)   # (b, k, d)
                     HU_pred  = jnp.einsum('bij,kj->bki', H_pred, U)   # (b, k, d)
