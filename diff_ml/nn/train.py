@@ -75,7 +75,7 @@ class WeightedSurrogate(eqx.Module):
 
 
 
-def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, batch_key: PRNGKeyArray, ref_model: ReferenceModel, dirs_per_x: Array | None, Svals: Array | None, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 0, precomputed_2nd: tuple | None = None):
+def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, batch_key: PRNGKeyArray, ref_model: ReferenceModel, dirs_per_x: Array | None, Svals: Array | None, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 1, precomputed_2nd: tuple | None = None):
     """
     combining 0th, 1st, 2nd and 3rd order losses with either equal weights or learnable weights
     """
@@ -190,7 +190,7 @@ def total_loss_fn(weighted_model: WeightedSurrogate, batch: DifferentialData, ba
 
 
 
-def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 0):
+def make_train_step(ref_model: ReferenceModel, optim, batch_size: int, variant: str, k: int, p: int, q: int, learnable_loss_weights: bool = True, do_approx_metrics: bool = False, k_rand: int = 1):
     """
     Create a JIT-compiled training step function, closing over all static parameters.
     """
@@ -296,7 +296,7 @@ def train(
     learnable_loss_weights: bool = True,
     do_approx_metrics: bool = False,
     do_test_eval: bool = True,
-    k_rand: int = 0,
+    k_rand: int = 1,
 ) -> Tuple[WeightedSurrogate, list[dict], StreamingHessianSketch | None, float]:
     """
     Train the model and evaluate on test data at the end of each epoch.

@@ -62,7 +62,7 @@ def compute_second_order_targets(
     k: int,
     p: int,
     q: int,
-    k_rand: int = 0,
+    k_rand: int = 1,
     target_key: PRNGKeyArray | None = None,
 ):
     """
@@ -171,7 +171,7 @@ def second_order_loss_fn(
     k: int,
     p: int,
     q: int,
-    k_rand: int = 0,
+    k_rand: int = 1,
     precomputed: tuple | None = None,
 ):
     """
